@@ -416,6 +416,13 @@ def _check_eq(a: Any, b: Any) -> None:
     raise AssertionError(f'{a!r} == {b!r}')
 
 
+def block_until_ready(array: Any) -> Any:
+  """Return `array` once computed; a `jax` function returns before its computation completes."""
+  if isinstance(array, jax.Array):
+    array.block_until_ready()
+  return array
+
+
 # %%
 _URL_BASE = 'https://github.com/hhoppe/data/raw/main'
 EXAMPLE_IMAGE = media.read_image(f'{_URL_BASE}/image.png')  # (128, 128, 3)
@@ -1970,7 +1977,7 @@ def experiment_with_resize_timing() -> None:
       text = f'# {dtype:7} {src_str:>13}->{dst_str:11}'
       for name, function in functions.items():
         _ = function()  # Possibly pre-compile/jit the function.
-        elapsed = hh.get_time(function, max_time=0.5)
+        elapsed = hh.get_time(lambda: block_until_ready(function()), max_time=0.5)
         text += f' {name}:{elapsed:5.3f}'
       text += ' s'
       print(text)
@@ -2007,8 +2014,11 @@ if EFFORT >= 2:
 # %%
 def test_compare_timing_of_resize_and_media_show_image() -> None:
   array = np.full((8192, 8192, 3), 0.5, np.float32)
-  time_resize = hh.get_time(lambda: resampler.resize(array, (256, 256)))  # show_image also ??
-  time_pil = hh.get_time(lambda: media.show_image(array, height=256))
+  # With return_html=True, show_image() does its work (resize, PNG encoding) but displays nothing.
+  time_resize = hh.get_time(
+      lambda: media.show_image(resampler.resize(array, (256, 256)), return_html=True)
+  )
+  time_pil = hh.get_time(lambda: media.show_image(array, height=256, return_html=True))
   print(f'Timing: resize:{time_resize:.1f} media_pil:{time_pil:.1f} s')
   # Timing: resize:0.1 media_pil:1.5 s
   assert 0.01 < time_resize / time_pil < 0.5
@@ -2108,17 +2118,17 @@ def test_profile_downsampling(
   for name, function in functions.items():
     function()  # Pre-compile/jit the code.
     if 1:  # Min time over several iterations is more reliable.
-      elapsed, result = hh.get_time_and_result(function, max_time=0.2)
+      elapsed, result = hh.get_time_and_result(lambda: block_until_ready(function()), max_time=0.2)
       print(f'# {name:20}: {elapsed:5.3f} s')
     else:
       with hh.timing(f'# {name:20}'):
-        result = function()
+        result = block_until_ready(function())
     result = resampler._arr_numpy(result)
     _check_eq(result.dtype, dtype)
     _check_eq(result.shape, (*new_shape, ch))
     assert np.allclose(result, expected)
     if also_prun:
-      hh.prun(function, top=2)
+      hh.prun(lambda: block_until_ready(function()), top=2)
 
 
 if EFFORT >= 1:
@@ -2189,13 +2199,13 @@ def test_profile_upsampling(
   expected = resampler.resize_in_numpy(array, new_shape, filter=filter)
   for name, function in functions.items():
     function()  # Pre-compile/jit.
-    elapsed, result = hh.get_time_and_result(function, max_time=0.5)
+    elapsed, result = hh.get_time_and_result(lambda: block_until_ready(function()), max_time=0.5)
     print(f'# {name:20}: {elapsed:5.3f} s')
     result = resampler._arr_numpy(result)
     assert np.allclose(result, expected)
     _check_eq(result.dtype, dtype)
     if also_prun:
-      hh.prun(function, top=2)
+      hh.prun(lambda: block_until_ready(function()), top=2)
 
 
 # %%
@@ -2235,7 +2245,17 @@ if EFFORT >= 2:
 
 # %% [markdown]
 # Conclusions:
-# - ??
+# - For upsampling, OpenCV `cv.resize` is the fastest: about 2.5x faster than `resize_in_numpy`
+#   for RGB and over 10x for a single channel (though it uses `'lanczos4'` and its own cubic).
+# - `resize_in_numpy` and `resize_in_torch` take nearly the same time for every filter, because the
+#   transposing copy between the two 1D passes (`ndarray.reshape` or `np.ascontiguousarray`) costs
+#   more than the sparse matrix multiplications.
+# - `torch.nn.functional.interpolate` (without antialiasing) is the fastest for `'triangle'`
+#   (bilinear), but it is slow for `'trapezoid'`, which it computes using `adaptive_avg_pool2d`.
+# - The `jax` versions are 2-4x slower than `resize_in_numpy`; jitting gains at most 1.5x, and it
+#   is slower for a single channel.
+#   Because `jaxjit_resize` returns before its computation completes, timings must wait for the
+#   result (`block_until_ready`); without that, its 0.007 s for `'lanczos3'` was just the dispatch.
 
 # %% [markdown]
 # # Applications and experiments
@@ -2814,14 +2834,13 @@ if 0:
 # %%
 def test_jax1(filter='cubic') -> None:
   array = jnp.ones((4_000,) * 2)
-  hh.print_time(lambda: resampler.resize(array, (3, 3), filter=filter), max_time=0)
-  hh.print_time(lambda: resampler.resize(array, (3, 3), filter=filter), max_time=0)
-  hh.print_time(lambda: resampler.resize(array, (3, 3), filter=filter), max_time=0)
+  functions = [resampler.resize]
   if not resampler._get_filter(filter).requires_digital_filter:
     # Else: TracerArrayConversionError in np.asarray() in _apply_digital_filter_1d().
-    hh.print_time(lambda: resampler.jaxjit_resize(array, (3, 3), filter=filter), max_time=0)
-    hh.print_time(lambda: resampler.jaxjit_resize(array, (3, 3), filter=filter), max_time=0)
-    hh.print_time(lambda: resampler.jaxjit_resize(array, (3, 3), filter=filter), max_time=0)
+    functions.append(resampler.jaxjit_resize)
+  for function in functions:
+    for _ in range(3):  # The first call includes the jax compilation.
+      hh.print_time(lambda: block_until_ready(function(array, (3, 3), filter=filter)), max_time=0)
 
 
 if EFFORT >= 1:
@@ -5119,7 +5138,7 @@ def experiment_compare_upsampling_with_other_libraries(gridscale=2.0) -> None:
   for name, func in funcs.items():
     if 'jax' in name:
       func()  # Pre-compile/jit the code.
-    elapsed, image = hh.get_time_and_result(func, max_time=0.05)
+    elapsed, image = hh.get_time_and_result(lambda: block_until_ready(func()), max_time=0.05)
     image = resampler._arr_numpy(image)
     _check_eq(image.dtype, np.float32)
     psnr = get_psnr(image, original)
@@ -5213,7 +5232,7 @@ def experiment_compare_downsampling_with_other_libraries(gridscale=0.1, shape=(1
     if name.startswith('jax.image.resize') and sys.platform == 'win32':
       continue  # Skip because it hangs for some unknown reason.
     func()  # Pre-compile/jit the code.
-    elapsed, image = hh.get_time_and_result(func, max_time=0.05)
+    elapsed, image = hh.get_time_and_result(lambda: block_until_ready(func()), max_time=0.05)
     image = resampler._arr_numpy(image)
     upsampled = resampler._original_resize(image, original.shape[:2], filter='lanczos5')
     psnr = get_psnr(upsampled, original)
