@@ -54,7 +54,7 @@ It supports:
 
 - few dependencies (only `numpy` and `scipy`) and **no C extension code**, yet
 
-- **faster resizing** than the C++ implementation in `torch.nn`.
+- **faster resizing** than the C++ implementation in `torch.nn` for box/trapezoid downsampling and cubic upsampling.
 
 A key strategy is to leverage existing sparse matrix representations and operations.
 

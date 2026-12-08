@@ -57,7 +57,7 @@
 # - few dependencies (only `numpy` and `scipy`) and **no C extension code**, yet
 #
 # - [**faster resizing**](#Comparisons-with-other-libraries) than the C++ implementation
-#   in `torch.nn`.
+#   in `torch.nn` for box/trapezoid downsampling and cubic upsampling.
 #
 # A key strategy is to leverage existing sparse matrix representations and tensor operations.
 
@@ -1001,19 +1001,20 @@ def test_profile_resample() -> None:
 
 if EFFORT >= 2:
   test_profile_resample()
-# The bottleneck is the memory gather:
-# Prun: tottime    3.441 overall_cumtime
-#         1.694    1.694 getitem (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:345)
-#         0.398    0.398 numpy.core._multiarray_umath.c_einsum (built-in)
-#         0.361    0.361 ones (numpy/core/numeric.py:136)
-#         0.279    3.007 resample (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:2956)
-#         0.185    0.247 interpolate_using_cached_samples (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:158)
-# Prun: tottime    2.986 overall_cumtime
-#         1.659    1.659 getitem (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:345)
-#         0.384    0.384 numpy.core._multiarray_umath.c_einsum (built-in)
-#         0.280    2.936 resample (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:2956)
-#         0.182    0.245 interpolate_using_cached_samples (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:158)
-#         0.128    0.128 numpy.ufunc.reduce
+# The memory gather (getitem, using np.take on a flattened array) remains the largest cost;
+# with `array[iy, ix]` it took 2.9 s here (numpy 2.4 made it 1.8x slower than numpy 2.3).
+# Prun: tottime    2.415 overall_cumtime
+#         0.537    0.537 ones (numpy/_core/numeric.py:170)
+#         0.368    0.402 bmm_einsum (numpy/_core/einsumfunc.py:1146)
+#         0.366    0.366 numpy.ndarray.take
+#         0.249    0.630 getitem (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:433)
+#         0.171    0.211 interpolate_using_cached_samples (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:159)
+# Prun: tottime    1.766 overall_cumtime
+#         0.359    0.404 bmm_einsum (numpy/_core/einsumfunc.py:1146)
+#         0.335    0.335 numpy.ndarray.take
+#         0.253    0.605 getitem (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:433)
+#         0.170    0.209 interpolate_using_cached_samples (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:159)
+#         0.163    1.734 resample (/mnt/c/Users/hhoppe/Dropbox/proj/resampler/resampler/__init__.py:3113)
 
 # %%
 if 0:  # For testing.
@@ -1098,11 +1099,12 @@ test_cached_sampling_of_1d_function()
 # %%
 def test_profile_downsample_in_2d_using_box_filter(shape=(512, 512)) -> None:
   array = np.ones((4096, 4096))
+  resampler._downsample_in_2d_using_box_filter(array, shape)  # Pre-jit (or load from the cache).
   hh.print_time(lambda: resampler._downsample_in_2d_using_box_filter(array, shape), max_time=0.4)
 
 
 test_profile_downsample_in_2d_using_box_filter()  # Uses numba.
-# 3.43 ms
+# 2.48 ms
 
 
 # %%
@@ -1687,9 +1689,9 @@ def experiment_parallelism() -> None:
 
 if EFFORT >= 1:
   experiment_parallelism()
-# arraylib=numpy     : 0.277488   1.78x
-# arraylib=torch     : 0.259070  10.02x
-# arraylib=jax       : 0.688079   2.86x
+# arraylib=numpy     : 0.322650   1.65x
+# arraylib=torch     : 0.263370   6.98x
+# arraylib=jax       : 0.651841   3.40x
 
 # %%
 # https://stackoverflow.com/questions/16814273/how-to-parallelise-scipy-sparse-matrix-multiplication
@@ -1824,8 +1826,8 @@ def test_multithreading(tiny_test=False, verbose=False) -> None:
 if EFFORT >= 1:  # Uses numba.
   test_multithreading()
   test_multithreading(tiny_test=True)  # The overhead is very small for numba_threaded:
-# single:104.405 ms  executor: 39.445 ms  numba: 39.770 ms
-# single:  0.002 ms  executor:  0.903 ms  numba:  0.005 ms
+# single: 92.854 ms  executor: 32.395 ms  numba: 30.259 ms
+# single:  0.002 ms  executor:  1.245 ms  numba:  0.006 ms
 
 # %%
 # Conclusions:
@@ -1880,15 +1882,15 @@ def experiment_measure_executor_overhead(task=lambda _: None) -> None:
 
 if EFFORT >= 2:
   experiment_measure_executor_overhead()
-  # num_threads=24  1.11 ms
-  # num_threads=12  0.61 ms
-  # num_threads= 6  0.41 ms
-  # num_threads= 1  0.10 ms
+  # num_threads=24  2.36 ms
+  # num_threads=12  1.27 ms
+  # num_threads= 6  0.81 ms
+  # num_threads= 1  0.23 ms
   experiment_measure_executor_overhead(task=lambda _: np.dot(np.ones((1, 1)), np.ones((1, 1))))
-  # num_threads=24  1.39 ms
-  # num_threads=12  0.81 ms
-  # num_threads= 6  0.51 ms
-  # num_threads= 1  0.12 ms
+  # num_threads=24  3.02 ms
+  # num_threads=12  1.54 ms
+  # num_threads= 6  0.95 ms
+  # num_threads= 1  0.25 ms
 
 # %%
 # https://stackoverflow.com/questions/39611045  # multiprocessing.Array(..., lock=False); multiprocessing.Pool(initargs=...); np.frombuffer().
@@ -2141,9 +2143,6 @@ if EFFORT >= 2:
   test_profile_downsampling((2000, 2000, 4), (1000, 1000))
   test_profile_downsampling((5000, 5000, 1), (1000, 1000), also_prun=True)
 if EFFORT >= 2:
-  # Occasional Numba error when invoking `jitted_function(a)`:
-  # RuntimeError: In 'NRT_adapt_ndarray_to_python', 'descr' is NULL.
-  # The solution is to delete ~/.cache/numba/resampler_*/ and/or ./resampler/__pycache__/ .
   test_profile_downsampling((8192, 8192, 3), (2048, 2048))
   test_profile_downsampling((8192, 8192, 1), (2048, 2048))
 
@@ -2245,14 +2244,16 @@ if EFFORT >= 2:
 
 # %% [markdown]
 # Conclusions:
-# - For upsampling, OpenCV `cv.resize` is the fastest: about 2.5x faster than `resize_in_numpy`
+# - For upsampling, OpenCV `cv.resize` is the fastest: about 2.3-4x faster than `resize_in_numpy`
 #   for RGB and over 10x for a single channel (though it uses `'lanczos4'` and its own cubic).
-# - `resize_in_numpy` and `resize_in_torch` take nearly the same time for every filter, because the
-#   transposing copy between the two 1D passes (`ndarray.reshape` or `np.ascontiguousarray`) costs
-#   more than the sparse matrix multiplications.
+# - For RGB, `resize_in_numpy` and `resize_in_torch` take similar times for every filter, because
+#   the transposing copy between the two 1D passes (`ndarray.reshape` or `np.ascontiguousarray`)
+#   costs more than the sparse matrix multiplications.
+#   For a single channel, `resize_in_torch` is about 2x faster.
 # - `torch.nn.functional.interpolate` (without antialiasing) is the fastest for `'triangle'`
-#   (bilinear), but it is slow for `'trapezoid'`, which it computes using `adaptive_avg_pool2d`.
-# - The `jax` versions are 2-4x slower than `resize_in_numpy`; jitting gains at most 1.5x, and it
+#   (bilinear), on par with OpenCV; for `'trapezoid'`, which it computes using
+#   `adaptive_avg_pool2d`, it is no faster than `resize_in_numpy` and 4x slower than OpenCV.
+# - The `jax` versions are 2-5x slower than `resize_in_numpy`; jitting gains at most 1.3x, and it
 #   is slower for a single channel.
 #   Because `jaxjit_resize` returns before its computation completes, timings must wait for the
 #   result (`block_until_ready`); without that, its 0.007 s for `'lanczos3'` was just the dispatch.
@@ -2997,6 +2998,9 @@ if EFFORT >= 2:
 # max_block_size=   400_000 9.409 s
 # max_block_size=   800_000 10.123 s
 # max_block_size= 4_000_000 11.023 s
+
+# 2026-12-07: max_block_size = 40_000 is still best for torch and jax, and about equal to 10_000
+# for numpy (see the cell output).
 
 # %% [markdown]
 # ## Visualization of filters
@@ -4475,15 +4479,17 @@ def experiment_with_convolution() -> None:
       elapsed = hh.get_time(function, max_time=0.2)
       print(f'{name:25}: {elapsed:.3f} s')
 
-  if EFFORT >= 2:  # For 10x downsampling, convolution on source grid is 10x slower.
+  if EFFORT >= 2:  # For 10x downsampling, convolution on source grid is ~22x slower.
     array = np.ones((1000, 2000, 3), np.float32)
     filter = np.ones((61, 61), np.float32)
-    # (resize to (100, 200) lanczos3 39 ms)
-    # (resample to (100, 200) lanczos3 30 ms but aliased)
-    hh.print_time(lambda: scipy_convolve(array, filter, reflect=False))  # 309 ms
-    hh.print_time(lambda: scipy_convolve(array, filter, reflect=True))  # 325 ms
+    # (resize to (100, 200) lanczos3 2.9 ms)
+    # (resample to (100, 200) lanczos3 18 ms but aliased)
+    hh.print_time(lambda: scipy_convolve(array, filter, reflect=False))  # 65.2 ms
+    hh.print_time(lambda: scipy_convolve(array, filter, reflect=True))  # 73.9 ms
 
-  if EFFORT >= 2:  # Convolution on source grid is 8-12x slower than resampler.resize().
+  # Convolution on source grid is 9-28x slower than resampler.resize() for downsample in 2-8.
+  # (For downsample=1, resize() returns quickly because the shape is unchanged.)
+  if EFFORT >= 2:
     array = np.ones((2000, 2000, 3), np.float32)
     for downsample in [1, 2, 3, 4, 8]:
       filter = np.ones((2 * 3 * downsample + 1,) * 2, np.float32)
@@ -4504,8 +4510,8 @@ if EFFORT >= 1:
 #   but only operates in 2D and using the same filter for both axes.
 # - `torch.nn.functional.conv2d` with padding is slow; instead we implement it ourselves.
 # - `scipy.convolve` and `torch.conv2d` are both fast!
-# - However, all these convolutions are ~10x slower than the "strided convolution" in the
-#   `resampler.resize()` operation.
+# - However, all these convolutions are ~10-30x slower than the "strided convolution" in the
+#   `resampler.resize()` operation, increasingly so for larger downsampling factors.
 #   It does seem wasteful to be computing the convolution on all source pixels
 #   when the smaller output will just subsample the result.
 
@@ -4756,8 +4762,8 @@ def test_inverse_convolution_2d(
   }
   if gridtype == 'dual' and boundary == 'reflect' and degree == 3:
     new_shape = (np.array(array.shape[:2]) * gridscale + 0.5).astype(int)
-    hh.print_time(lambda: resampler.resize(array, new_shape, filter='cubic'))  # 20 ms
-    hh.print_time(lambda: resampler.resize(array, new_shape, filter='lanczos5'))  # 35 ms
+    hh.print_time(lambda: resampler.resize(array, new_shape, filter='cubic'))  # 4.30 ms
+    hh.print_time(lambda: resampler.resize(array, new_shape, filter='lanczos5'))  # 5.82 ms
     functions = {
         **functions,
         'solveh_banded': run_solveh_banded,
@@ -4783,14 +4789,13 @@ def test_inverse_convolution_2d(
 
 if EFFORT >= 1:
   test_inverse_convolution_2d()
-# 8.02 ms
-# 11.8 ms
-# general         : 0.011 s  (max_error: 2.98e-07)
+# 4.30 ms
+# 5.82 ms
+# general         : 0.012 s  (max_error: 2.98e-07)
 # spline_filter1d : 0.009 s  (max_error: 1.19e-07)
-# solveh_banded   : 0.009 s  (max_error: 2.98e-07)
-# splu            : 0.021 s  (max_error: 2.38e-07)
-# filtfilt        : 0.074 s  (max_error: 5.96e-07)
-
+# solveh_banded   : 0.010 s  (max_error: 2.98e-07)
+# splu            : 0.018 s  (max_error: 2.38e-07)
+# filtfilt        : 0.088 s  (max_error: 5.96e-07)
 if EFFORT >= 2:
   test_inverse_convolution_2d(dtype=np.complex128)
   test_inverse_convolution_2d(degree=5)
@@ -4799,21 +4804,21 @@ if EFFORT >= 2:
   test_inverse_convolution_2d(boundary='clamp')
   test_inverse_convolution_2d(gridtype='primal', boundary='reflect')
   test_inverse_convolution_2d(gridtype='primal', boundary='clamp')
-# 66.4 ms
-# 81.6 ms
+# 16.1 ms
+# 17.4 ms
 # general         : 0.026 s  (max_error: 5.55e-16)
-# spline_filter1d : 0.024 s  (max_error: 7.02e-16)
-# solveh_banded   : 0.024 s  (max_error: 5.55e-16)
-# splu            : 0.045 s  (max_error: 7.45e-16)
+# spline_filter1d : 0.022 s  (max_error: 7.02e-16)
+# solveh_banded   : 0.025 s  (max_error: 5.55e-16)
+# splu            : 0.036 s  (max_error: 7.45e-16)
 # general         : 0.032 s  (max_error: 2.38e-07)
 # spline_filter1d : 0.015 s  (max_error: 1.19e-07)
 # general         : 0.025 s  (max_error: 2.98e-07)
 # spline_filter1d : 0.015 s  (max_error: 1.19e-07)
-# general         : 0.033 s  (max_error: 2.98e-07)
-# spline_filter1d : 0.012 s  (max_error: 1.19e-07)
+# general         : 0.022 s  (max_error: 2.98e-07)
+# spline_filter1d : 0.011 s  (max_error: 1.19e-07)
 # general         : 0.011 s  (max_error: 2.98e-07)
 # spline_filter1d : 0.009 s  (max_error: 1.19e-07)
-# general         : 0.015 s  (max_error: 2.38e-07)
+# general         : 0.016 s  (max_error: 2.38e-07)
 # spline_filter1d : 0.009 s  (max_error: 1.19e-07)
 # general         : 0.011 s  (max_error: 2.98e-07)
 # spline_filter1d : 0.009 s  (max_error: 1.19e-07)
@@ -4821,13 +4826,13 @@ if EFFORT >= 2:
 # %% [markdown]
 # Conclusions:
 # - Unfortunately, all these digital-filter implementations take
-#   about the same time as the direct `resampler.resize()` operation.
+#   longer than the direct `resampler.resize()` operation.
 # - E.g., for 2x upsampling, just running the `degree=3` digital filter takes
-#   as much time as resizing with a `radius=3` filter.
-# - The digital filter becomes worthwhile if the upscaling
-#   (or downscaling) factor is 4.0 or greater.
-# - `scipy.linalg.solveh_banded` gives the fastest time,
-#   but it does not support `boundary='wrap'`.
+#   2-3x as much time as resizing with a `'cubic'` filter (float32), or 1.3-1.6x for complex128.
+# - The digital filter was found worthwhile if the upscaling (or downscaling) factor is 4.0 or
+#   greater; since `resize()` has become faster, the threshold is likely higher (not re-measured).
+# - `scipy.ndimage.spline_filter1d` and `scipy.linalg.solveh_banded` give the fastest times,
+#   but `solveh_banded` does not support `boundary='wrap'`.
 # - I tried running on just `dim = 0` (to simulate applying the digital
 #   filter to `array_flat`) and the speedup is very small.
 
@@ -5163,9 +5168,11 @@ if EFFORT >= 3:
 
 # %% [markdown]
 # Conclusions for upsampling:
-# - The cardinal spline of `order=3` does as well as `'lanczos3'`.
-# - `jaxjit_resize` gives good speedups.
-# - `resampler.resize` is generally fast, but is not as fast as `torch.nn.interp` for cubic upsampling or
+# - The cardinal spline of `order=3` does as well as `'lanczos3'`, but is about 3x slower.
+# - `jaxjit_resize` is about 2x faster than `resize_in_jax`, but still about 2x slower than
+#   `resampler.resize`.
+# - `resampler.resize` is generally fast (faster than `torch.nn.interp` for cubic upsampling),
+#   but it is not as fast as `torch.nn.interp` for bilinear (`'triangle'`) upsampling or
 #   as fast as OpenCV for cubic and Lanczos upsampling.
 
 # %% [markdown]
@@ -5251,11 +5258,6 @@ if EFFORT >= 1:
   experiment_compare_downsampling_with_other_libraries()
 
 # %%
-# Occasional Numba error in 'resize trapezoid' when invoking jitted_function(a):
-# RuntimeError: In 'NRT_adapt_ndarray_to_python', 'descr' is NULL.
-# The solution is to delete ~/.cache/numba/resampler_*/ and/or ./resampler/__pycache__/ .
-
-# %%
 if EFFORT >= 3:
   experiment_compare_downsampling_with_other_libraries(gridscale=1 / 8)
   experiment_compare_downsampling_with_other_libraries(gridscale=0.1007)
@@ -5291,8 +5293,12 @@ test_downsample_timing()
 # - The `skimage.transform.resize` also requires `anti_aliasing=True` and it introduces a
 #   Gaussian prefilter which prevents aliasing but is blurry.
 # - OpenCV's best downsampling filter is `AREA`, which is not as sharp as a Lanczos filter.
-# - The `resampler.resize` box-filtering (using `numba`) is as fast as the C++ `OpenCV` implementation.
-# - `resampler.resize` achieves the fastest downsampling with a Lanczos or trapezoid filter.
+# - The `resampler.resize` box-filtering (using `numba`) is about 4x faster than the C++ `OpenCV`
+#   `AREA` implementation.
+# - `resampler.resize` achieves the fastest antialiased downsampling with a Lanczos or trapezoid
+#   filter (OpenCV's `'lanczos4'` is faster but does not prefilter, so it aliases).
+# - For antialiased cubic and triangle downsampling, `torch.nn.interp` is about 1.3-1.4x faster
+#   than `resampler.resize`.
 
 # %% [markdown]
 # ## Elongated arrays
@@ -5517,27 +5523,27 @@ hh.show_notebook_cell_top_times()
 # In[119] def test_jax_optimize_image_for_desired_upsampling(\n        1.908 s
 
 # EFFORT=2
-# Total time: 1094.50 s
-# In[121] def experiment_find_the_best_max_block_size(src_size=64,    251.111 s
-# In[ 92] def experiment_with_resize_timing() -> None:\n  def run(    181.926 s
-# In[ 91] def test_best_dimension_ordering_for_resize_timing(dtype=   161.734 s
-# In[136] def compare_boundary_rules_on_cropped_windows_of_images(\n  145.068 s
-# In[ 94] def test_profile_downsampling(\n    shape, new_shape,       73.370 s
-# In[ 90] def test_gamma_conversion_from_and_to_uint8_timings() ->    57.838 s
-# In[ 99] if EFFORT >= 2:\n  test_profile_upsampling((1024, 1024, 3), 42.627 s
-# In[179] def run_lint() -> None:\n  """Run checks on *.py notebook   33.871 s
-# In[153] def experiment_with_convolution() -> None:\n  # https://    15.706 s
-# In[ 60] def test_that_all_resize_and_resample_agree(shape=(3, 2, 2) 15.674 s
-# In[ 97] if EFFORT >= 1:\n  test_profile_upsampling((1024, 1024, 1), 11.852 s
-# In[ 50] def test_profile_resample() -> None:\n  def run(src_shape,   9.834 s
-# In[155] def test_inverse_convolution_2d(\n    gridscale=2.0,         8.271 s
-# In[169] def experiment_compare_downsampling_with_other_libraries(    7.882 s
-# In[167] def experiment_compare_upsampling_with_other_libraries(      5.841 s
-# In[111] def experiment_shear_image(\n    downscale=4, degrees=30,    5.465 s
-# In[ 93] def test_compare_timing_of_resize_and_media_show_image() ->  5.418 s
-# In[124] if EFFORT >= 1:\n  visualize_filters({f"\'{name}\'":         4.166 s
-# In[ 75] def test_jax_image_resize() -> None:\n  at_boundaries = [    3.896 s
-# In[ 81] # This analysis is only for 1D resize; it fails to account   2.985 s
+# Total time: 725.93 s
+# In[121] def experiment_find_the_best_max_block_size(src_size=64,    218.871 s
+# In[ 91] def test_best_dimension_ordering_for_resize_timing(dtype=   140.357 s
+# In[ 92] def experiment_with_resize_timing() -> None:\n  def run(    57.471 s
+# In[ 94] def test_profile_downsampling(\n    shape, new_shape,       54.175 s
+# In[ 90] def test_gamma_conversion_from_and_to_uint8_timings() ->    42.964 s
+# In[178] def run_lint() -> None:\n  """Run checks on *.py notebook   40.530 s
+# In[136] def compare_boundary_rules_on_cropped_windows_of_images(\n  37.347 s
+# In[ 99] if EFFORT >= 2:\n  test_profile_upsampling((1024, 1024, 3), 13.795 s
+# In[153] def experiment_with_convolution() -> None:\n  # https://    13.576 s
+# In[ 60] def test_that_all_resize_and_resample_agree(shape=(3, 2, 2) 13.340 s
+# In[ 50] def test_profile_resample() -> None:\n  def run(src_shape,   8.944 s
+# In[155] def test_inverse_convolution_2d(\n    gridscale=2.0,         7.075 s
+# In[169] def experiment_compare_downsampling_with_other_libraries(    6.333 s
+# In[111] def experiment_shear_image(\n    downscale=4, degrees=30,    5.078 s
+# In[167] def experiment_compare_upsampling_with_other_libraries(      4.693 s
+# In[ 93] def test_compare_timing_of_resize_and_media_show_image() ->  4.383 s
+# In[124] if EFFORT >= 1:\n  visualize_filters({f"\'{name}\'":         3.638 s
+# In[ 88] def experiment_measure_executor_overhead(task=lambda _:      3.509 s
+# In[ 75] def test_jax_image_resize() -> None:\n  at_boundaries = [    3.123 s
+# In[ 97] if EFFORT >= 1:\n  test_profile_upsampling((1024, 1024, 1),  2.481 s
 
 # EFFORT=3
 # Total time: ? s

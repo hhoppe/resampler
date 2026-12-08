@@ -9,7 +9,7 @@ from __future__ import annotations
 # __init__.pyi (for the actual content)!
 
 __docformat__ = 'google'
-__version__ = '1.1.8'
+__version__ = '1.1.9'
 __version_info__ = tuple(int(num) for num in __version__.split('.'))
 
 import abc
@@ -234,6 +234,12 @@ class _DownsampleIn2dUsingBoxFilter:
     signature = dtype, block_height, block_width, ch
     jitted_function = self._jitted_function.get(signature)
     if not jitted_function:
+      # Numba names the Environment of compiled code after its qualname, argument types, and a
+      # per-process counter, and reuses any existing Environment of that name.  Closure variants
+      # sharing one qualname could then pair cached code with the Environment of another variant,
+      # failing with "In 'NRT_adapt_ndarray_to_python', 'descr' is NULL".  A unique qualname per
+      # variant also gives each variant its own cache index file.
+      func.__qualname__ += f'_{dtype}_{block_height}_{block_width}_{ch}'
       jitted_function = numba.njit(func, parallel=True, fastmath=True, cache=True)
       self._jitted_function[signature] = jitted_function
 
@@ -241,8 +247,10 @@ class _DownsampleIn2dUsingBoxFilter:
       result = jitted_function(a)
     except RuntimeError:
       message = (
-          'resampler: This runtime error may be due to a corrupt pycache; '
-          'try deleting ~/.cache/numba/resampler_*/ and/or ./resampler/__pycache__/ .'
+          'resampler: In earlier versions, a cached jitted variant could get the numba Environment '
+          'of another variant (failing with descr is NULL); unique qualnames should fix that. '
+          'If a runtime error persists, try deleting the resampler_*/ directories in '
+          '$NUMBA_CACHE_DIR if it is set, else the *.nbi and *.nbc files in resampler/__pycache__/ .'
       )
       print(message, file=sys.stdout, flush=True)
       print(message, file=sys.stderr, flush=True)
@@ -421,6 +429,31 @@ class _NumpyArraylib(_Arraylib[_NDArray]):
 
   def sqrt(self) -> _NDArray:
     return np.sqrt(self.array)
+
+  def getitem(self, indices: Any) -> _NDArray:
+    # Advanced indexing with several index arrays (e.g., `array[iy, ix]` gathering 3-channel
+    # pixels) is slow, and became 1.8x slower in numpy 2.4.  Gathering rows of the array
+    # flattened over the indexed dims with a single linearized index is 3-6x faster.
+    array = self.array
+    if (
+        isinstance(indices, tuple)
+        and 2 <= len(indices) <= array.ndim
+        and array.flags.c_contiguous
+        and all(
+            isinstance(index, np.ndarray) and np.issubdtype(index.dtype, np.integer)
+            for index in indices
+        )
+        and all(
+            index.size == 0 or (index.min() >= 0 and index.max() < size)
+            for index, size in zip(indices, array.shape, strict=False)
+        )
+    ):
+      flat_index = indices[0].astype(np.intp)
+      for index, size in zip(indices[1:], array.shape[1 : len(indices)], strict=True):
+        flat_index = flat_index * size + index
+      flat_array = array.reshape(-1, *array.shape[len(indices) :])
+      return np.take(flat_array, flat_index, axis=0)
+    return array[indices]
 
   def where(self, if_true: Any, if_false: Any) -> _NDArray:
     condition = self.array
