@@ -434,7 +434,7 @@ EXAMPLE_PHOTO = media.read_image(f'{_URL_BASE}/lillian_640x480.png')  # (480, 64
 def example_tissot_image() -> _NDArray:
   """Return image of shape (1000, 2000, 3) from
   https://commons.wikimedia.org/wiki/File:Tissot_indicatrix_world_map_equirectangular_proj.svg
-  convert -size 2000x Tissot_indicatrix_world_map_equirectangular_proj.svg tissot_2000px.png"""
+  magick -size 2000x Tissot_indicatrix_world_map_equirectangular_proj.svg tissot_2000px.png"""
   url = 'https://github.com/hhoppe/data/raw/main/tissot_2000px.png'
   return media.read_image(url)[..., :3]
 
