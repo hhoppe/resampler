@@ -264,3 +264,18 @@ jobs:
           cat release_notes.md
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --notes-file release_notes.md
         fi
+
+  keepalive:
+    name: Keep the scheduled runs enabled
+    # GitHub disables the schedule of a workflow after 60 days without repository activity;
+    # re-enabling the workflow restarts that period.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+    - name: Re-enable this workflow
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh workflow enable main.yml -R "$GITHUB_REPOSITORY"
