@@ -70,7 +70,7 @@ build-backend = "flit_core.buildapi"
 
 [tool.autopep8]
 indent_size = 2
-ignore = "E111,E114,E121,E125,E126,E129,E226,E302,E305,E501,W504,E741,E20,W503,E731"
+ignore = "E111,E114,E121,E125,E126,E129,E226,E301,E302,E305,E501,W504,E741,E20,W503,E731"
 aggressive = 3
 recursive = true
 exclude = "Other,resampler_other*,.ipynb_checkpoints"
